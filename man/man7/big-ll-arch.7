@@ -138,9 +138,8 @@ Single population size: 1024 * 64 bytes = 64 KB.
 Double-buffered arena footprint: 2 * 64 KB = 128 KB.
 .El
 .Pp
-The entire working set of both parent and offspring populations resides
-permanently inside the 128 KB L1D cache, achieving 0% L2 cache eviction rates
-during generational selection and crossover loops.
+A single population slab fits inside the 128 KB L1D cache, while the
+double-buffered slabs consume 128 KB before auxiliary linkage and stack state.
 .Sh UNIFIED MEMORY ARCHITECTURE (UMA) AND METAL GPU DISPATCH
 When candidate batch sizes exceed CPU L1/L2 throughput thresholds
 .Pq Ar N No >= 65,536 ,
@@ -163,19 +162,29 @@ Because host CPU virtual addresses and Metal GPU device addresses point to the
 identical physical memory pages, transfer latency is zero
 .Pq Ql T_transfer = 0 ,
 eliminating the PCIe bus bottlenecks that afflict discrete GPU architectures.
-.Ss 5-Cycle Logarithmic Reductions via simd_shuffle_xor
-Inside the Metal compute kernel, parallel fitness reductions are executed across
-32-thread SIMDgroups using hardware register shuffles rather than threadgroup
-shared memory:
-.Bd -literal -offset indent
-// 32-lane logarithmic cross-lane reduction
-for (ushort offset = 16; offset > 0; offset >>= 1) {
-    partial_sum += simd_shuffle_xor(partial_sum, offset);
-}
-.Ed
-.Pp
-This executes in exactly 5 clock cycles, bypasses threadgroup memory bank
-conflicts entirely, and achieves over 907 Million evaluations per second.
+.Ss Thread-Per-Candidate MSL Kernels
+The current Metal backend in
+.Pa src/metal/metal_bridge.m
+implements three compute kernels:
+.Ql onemax_eval_kernel ,
+.Ql finance_eval_kernel ,
+and
+.Ql ga_reproduce_kernel .
+Each GPU thread evaluates or reproduces one candidate independently via
+.Ql dispatchThreads:threadsPerThreadgroup:
+(threadgroup size capped at 256).
+No threadgroup shared memory or
+.Ql simd_shuffle_xor
+reductions are used in the current kernels; best-fitness extraction in
+.Ql bigll_metal_evolve_finance
+performs a CPU scan over
+.Ql shared_fit_buf
+after command buffer completion.
+When callers pass pointers from
+.Ql getSharedChromBuffer ,
+evaluation avoids host copying; external pointers incur a single host
+.Ql memcpy
+into the shared UMA buffer.
 .Sh USER-SPACE HARDWARE SPIN SYNCHRONIZATION
 When waiting for generational barrier synchronization across threads,
 invoking kernel context switches via
@@ -200,33 +209,29 @@ If the barrier condition is not satisfied after 128 iterations, the thread
 parks via an atomic condition wait, releasing CPU execution resources to the OS.
 .El
 .Sh DISTRIBUTED TRANSPORT ARCHITECTURE
-When operating in clustered multi-node mode
-.Pq Fl -cluster ,
-.Nm
-supports multiple migration transport backends:
-.Bl -tag -width "Thunderbolt PCIe"
-.It Sy Thunderbolt PCIe Mesh
-Direct point-to-point connection between Apple Silicon Macs via Thunderbolt 4
-or 5 cables (40--80 Gbps).
-Utilizes kernel-bypass ring buffers monitored via BSD
-.Xr kqueue 2
-events.
-.It Sy HPC RDMA
-Zero-copy Remote Direct Memory Access over InfiniBand or RoCE v2 fabrics for
-large-scale Linux supercomputing clusters.
-.It Sy POSIX Shared Memory
-Inter-process shared memory ring buffers
-.Pq Xr shm_open 2
-for multi-socket servers.
-.El
+.Pa src/ipc/distributed.zig
+defines the 128-byte, 64-byte aligned
+.Ql FrameHeader ,
+a
+.Ql TransportType
+enum
+.Pq Ql shm, mpi, rdma, mesh ,
+and a lock-free in-memory
+.Ql NetworkMailbox
+ring buffer.
+.Pa src/ipc/shm.zig
+implements anonymous and file-backed shared memory population layouts.
+Multi-node Thunderbolt DMA, RDMA (InfiniBand/RoCE), and MPI wire backends are
+not yet implemented in
+.Pa src/ .
 .Sh TELEMETRY AND TRACING
 Real-time microarchitectural telemetry is emitted via Apple's unified logging
 and signpost framework:
 .Bd -literal -offset indent
 #include <os/signpost.h>
-os_signpost_interval_begin(log_handle, spid, "Metal Finance QP Eval");
+os_signpost_interval_begin(s_bigll_log, sid, "BIG-LL Workload", "%{public}s", "Metal Finance QP Eval");
 // ... GPU execution ...
-os_signpost_interval_end(log_handle, spid, "Metal Finance QP Eval");
+os_signpost_interval_end(s_bigll_log, sid, "BIG-LL Workload", "%{public}s", "Metal Finance QP Eval");
 .Ed
 .Pp
 These traces can be captured and inspected using Apple Instruments under the
@@ -238,7 +243,6 @@ templates with sub-microsecond precision and zero perturbation of ALUs.
 .Xr big-ll 1 ,
 .Xr libbig_ll 3 ,
 .Xr bigd 5 ,
-.Xr kqueue 2 ,
 .Xr sysctl 3
 .Sh AUTHORS
 .An M. Arshad Aq Mt arshad10867c@gmail.com

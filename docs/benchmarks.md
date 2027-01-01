@@ -1,5 +1,7 @@
 # Component Documentation: Performance Benchmarking (`benchmarks/`)
 
+> **Note:** The historical single-run snapshot below (`1,753,384 evals/sec`, `N=256`) predates the current `bench_throughput.zig` suite. Current freshly measured numbers on Apple M1 (`lowpowermode=0`, Zig `0.16.0-dev.3153+d6f43caad`) are recorded in [`README.md`](../README.md) and [`docs/apple_silicon_architecture.md`](apple_silicon_architecture.md).
+
 ## 1. Specification
 
 The `bench_throughput.zig` benchmark quantifies execution throughput, generational latency, and memory behavior of the BIG-LL genetic engine under ReleaseFast optimization.

@@ -5,10 +5,10 @@
 Mainstream combinatorial optimization engines and evolutionary frameworks (e.g., DEAP in Python, GAlib in C++, Jenetics in Java) rely on heap-allocated, pointer-chased abstractions that treat the underlying hardware as an opaque virtual machine. On modern System-on-Chip (SoC) architectures like Apple Silicon, these patterns trigger severe architectural penalties: continuous L1/L2 data cache thrashing, translation lookaside buffer (TLB) misses, OS kernel scheduler thrashing across asymmetric cores, and bus serialization across discrete accelerator boundaries.
 
 This document details the systems engineering principles and microarchitectural co-design implemented in **BIG-LL** (Biologically Inspired Genetic Local Learning) to achieve:
-* **CPU Throughput:** **26.15 Million evaluations/second** on 4 Performance cores; **20.96 Million evaluations/second** across heterogeneous P+E cluster topologies.
-* **Metal GPU Throughput (UMA Zero-Copy):** **>907.70 Million evaluations/second** on Markowitz portfolio quadratic programming ($N = 4,194,304$); **>711.76 Million evaluations/second** on OneMax ($L = 256$).
-* **Memory Invariant:** **Exactly 0 bytes of dynamic runtime heap allocations** during active generational evolutionary loops ($\Delta \text{Heap}(g) = 0$), verified via a strict `CountingAllocator` memory audit across 50+ continuous generations.
-* **Native Apple Toolchain & Telemetry:** Dynamic SoC core interrogation via `sysctlbyname("hw.perflevel*")`, zero-overhead Xcode Instruments profiling via `<os/signpost.h>` (`com.apple.bigll`), and zero-copy Swift Package Manager integration (`bindings/swift`).
+* **CPU Throughput:** **20.84M evals/s** (S&P 500, 4 islands), **20.58M evals/s** (IEEE RTS-96, 4 islands), and **20.18M evals/s** (OneMax $L=256$, 8 heterogeneous islands, $N=4,096$) on Apple M1 (`lowpowermode=0`).
+* **Metal GPU Throughput (Shared UMA Buffer):** **1,226.07M evals/s** on packed 64-bit Markowitz portfolio QP ($N = 8,388,608$, 64 MiB buffer); **831.21M evals/s** on OneMax ($L = 256, N = 4,194,304$, 256 MiB buffer); **393.08M full-GA evals/s** in `evolveFinance` ($N=131,072$, 100 gens).
+* **Memory Invariant:** **0 bytes of dynamic runtime heap allocations** during active CPU evolutionary loops ($\Delta \text{Heap}(g) = 0$), verified via `CountingAllocator` in `tests/test_zero_allocation.zig` (50 generations, $L=256, N=128$).
+* **Native Apple Toolchain & Telemetry:** Dynamic SoC core interrogation via `sysctlbyname("hw.perflevel*")`, POSIX thread QoS hints via `pthread_set_qos_class_self_np`, Xcode Instruments signposts via `<os/signpost.h>` (`com.apple.bigll` / `ComputeEngine`), and Swift Package Manager C-ABI bindings (`bindings/swift`, requiring `zig build` first).
 * **Hardware-Software Co-Design:** Engineered specifically for the unified memory and heterogeneous core architecture of Apple Silicon (M1 through M4).
 
 ---
@@ -68,7 +68,7 @@ Because `words` enforces `align(64)`, `@alignOf(Chromosome(256))` is 64 bytes. T
 For an active evolutionary island population of $N = 1,024$ individuals:
 $$\text{Footprint} = 1,024 \times 64\text{ bytes} = 65,536\text{ bytes} = 64\text{ KB}$$
 
-Because $64\text{ KB} \le 128\text{ KB}$, the active sub-population resides **permanently inside the L1 Data Cache** throughout selection, recombination, mutation, and evaluation. No L1 evictions or L2 round-trip delays occur during intra-generation loops.
+Because $64\text{ KB} \le 128\text{ KB}$, a single active sub-population slab fits within the 128 KB L1 Data Cache. The double-buffered slabs total 128 KB before auxiliary linkage matrices and stack state, so hardware cache-miss rates depend on actual linkage tile and working-set pressure (not yet measured with PMC counters).
 
 ### 2.3 64-Byte Cacheline and 128-Byte SLC Boundary Alignment
 Apple Silicon CPU cores utilize 64-byte L1/L2 cache lines, while the coherent System-Level Cache (SLC) operates with a 128-byte cache line granularity.
@@ -195,7 +195,7 @@ Under this weighting:
 * **P-Cores:** Assigned $\approx 72\%$ of total population.
 * **E-Cores:** Assigned $\approx 28\%$ of total population.
 
-Both clusters arrive at the migration barrier at the exact same physical millisecond, increasing 8-core CPU throughput from $10.01\text{ M}$ to **$20.96\text{ Million evaluations/second}$**.
+Both clusters arrive at the migration barrier with balanced latency, reaching **$20.18\text{ Million evaluations/second}$** on 8 heterogeneous CPU islands ($N=4,096, L=256$, `lowpowermode=0`).
 
 ### 3.3 Dynamic Quality of Service (QoS) Thread Pinning
 To prevent macOS thread scheduler migrations from moving worker threads across clusters during execution, BIG-LL binds thread affinity at spawn based on the discovered P-core count:
@@ -264,7 +264,7 @@ Because evolutionary operators have low arithmetic intensity ($\mathcal{I} \le \
 Under Apple Silicon's Unified Memory Architecture:
 1. The CPU and GPU share the identical physical LPDDR5/LPDDR5X DRAM dies on-package.
 2. By configuring buffers with `MTLResourceStorageModeShared`, pointers allocated via `[device newBufferWithLength:options:]` provide a single virtual memory address accessible by both the CPU host and Metal compute command encoders.
-3. **PCIe bus transfer overhead is identically zero ($T_{\text{transfer}} = 0$)**. The CPU writes chromosome bitboards directly to shared memory, encodes compute command buffers, dispatches the Metal grid, and immediately reads fitness values upon completion without DMA copying.
+3. **PCIe bus transfer overhead is zero ($T_{\text{PCIe}} = 0$)** because there is no discrete bus. When callers supply buffers from `bigll_metal_get_shared_chrom_buffer` / `bigll_metal_get_shared_fit_buffer` (or use `bigll_metal_evolve_finance`), CPU and GPU access the shared buffer directly with zero copying. Passing an external host pointer triggers one host `memcpy` into `shared_chrom_buf`. Initial shared buffers (8 MiB chromosome / 512 KiB fitness) grow lazily ($2\times$) if a larger batch size is requested.
 
 ### 4.2 Struct Stride Execution Without AoS-to-SoA Conversion
 Standard GPU libraries require converting an array-of-structs (AoS) to a struct-of-arrays (SoA) before dispatch. BIG-LL eliminates intermediate reformatting by passing the exact struct stride directly into the Metal Shading Language (MSL) kernel:
@@ -290,14 +290,10 @@ kernel void onemax_eval_kernel(
 ```
 Here, `stride_words = @sizeOf(Chromosome(L)) / sizeof(u64)`. GPU ALUs stream contiguous 64-bit words directly from the host chromosome array with full memory coalescing.
 
-### 4.3 Hardware SIMDgroup-32 Cross-Lane Reductions
-Apple Silicon TBDR GPUs execute threads in lockstep groups of 32 threads, termed a **SIMDgroup**. 
-
-Rather than staging intermediate reduction states into shared threadgroup memory and invoking barrier synchronization (`threadgroup_barrier`), BIG-LL utilizes hardware **cross-lane shuffle instructions** (`simd_shuffle_xor`, `simd_prefix_inclusive_sum`).
-
-For a 32-thread SIMDgroup parallel reduction:
-$$T_{\text{reduce}} = \log_2(32) = 5\text{ instruction cycles}$$
-executes with **0 bytes of threadgroup memory allocation** and **exactly 0 bank conflicts**, reading register states directly across ALU multiplexers.
+### 4.3 Current MSL Kernel Execution Model (Thread-Per-Candidate)
+`src/metal/metal_bridge.m` currently defines three MSL compute kernels: `onemax_eval_kernel`, `finance_eval_kernel`, and `ga_reproduce_kernel`.
+Each GPU thread evaluates or reproduces one candidate independently, dispatched via `dispatchThreads:threadsPerThreadgroup:` with threadgroup size capped at 256.
+No threadgroup shared memory or SIMDgroup cross-lane shuffle intrinsics (`simd_shuffle_xor`, `simd_prefix_inclusive_sum`) are used in the current implementation; best-fitness extraction inside `bigll_metal_evolve_finance` performs a sequential CPU scan over `shared_fit_buf` after `waitUntilCompleted`. Moving that reduction onto the GPU with SIMDgroup intrinsics is future work.
 
 ### 4.4 Hardware Intrinsics: Single-Cycle Popcount & Fused Multiply-Add
 * **OneMax Evaluation:** Apple Silicon GPU ALUs execute MSL `popcount()` as a single-cycle native hardware instruction.
@@ -305,10 +301,10 @@ executes with **0 bytes of threadgroup memory allocation** and **exactly 0 bank 
   ```metal
   port_var = fma(w[i], row_dot, port_var);
   ```
-  This pipelines symmetric matrix-vector operations across all GPU execution cores, sustaining over **907.70 Million evaluations/second** at scale.
+  This pipelines symmetric matrix-vector operations across GPU execution cores, reaching **1,226.07 Million evaluations/second** at $N = 8,388,608$ (Apple M1, 8 GPU cores).
 
 ### 4.5 Memory Bandwidth vs. Arithmetic Intensity Tradeoff
-Evaluating a $16 \times 16$ Markowitz covariance matrix ($136$ symmetric FMAs) reaches higher throughput ($>907\text{ M/s}$) than OneMax ($>711\text{ M/s}$). This is governed by DRAM bandwidth vs. ALU arithmetic intensity:
+Evaluating a $16 \times 16$ Markowitz covariance matrix reaches higher throughput (1,226.07M evals/s at $N=8.39\text{M}$) than OneMax (831.21M evals/s at $N=4.19\text{M}$). This is governed by DRAM footprint vs. ALU arithmetic intensity:
 1. **DRAM Bandwidth Footprint:**
    - OneMax ($L=256$) passes a 64-byte padded struct per candidate ($8.39\text{ MB}$ per batch of 131,072).
    - Finance QP packs 16 4-bit asset weights into a single 64-bit integer ($8\text{ bytes}$ per individual $\to 1.05\text{ MB}$ per batch of 131,072).
@@ -412,73 +408,70 @@ print("Optimal Fitness: \(solver.bestFitness)")
 
 ## 7. Comprehensive Systems Telemetry & Benchmark Verification
 
-All benchmarks measured on native Apple Silicon hardware under release optimization flags (`-Doptimize=ReleaseFast`).
+All benchmarks freshly measured on Apple M1 (4P + 4E, 8 GPU cores, 8 GB RAM, macOS 26.5.2, Zig `0.16.0-dev.3153+d6f43caad`, `-Doptimize=ReleaseFast`, `lowpowermode=0`, Battery Power 77%).
 
 ### 7.1 Dedicated Metal GPU Scale Telemetry (`bench_metal`)
 
-Measured on Apple Silicon Zero-Copy UMA (`getSharedChromBuffer` / `getSharedFitnessBuffer`):
+Measured using shared UMA buffers (`getSharedChromBuffer` / `getSharedFitnessBuffer`):
 
 | Workload Domain | Population Size ($N$) | Buffer Footprint | Latency / Batch ($\mu\text{s}$) | Evaluation Throughput | Rate |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| Finance QP (16 Assets) | 4,096 | 0.03 MB | 124.73 | 32,838,984 evals/sec | 32.84 M/s |
-| Finance QP (16 Assets) | 16,384 | 0.13 MB | 169.19 | 96,837,605 evals/sec | 96.84 M/s |
-| Finance QP (16 Assets) | 65,536 | 0.50 MB | 475.54 | 137,813,129 evals/sec | 137.81 M/s |
-| Finance QP (16 Assets) | 131,072 | 1.00 MB | 671.47 | 195,203,026 evals/sec | 195.20 M/s |
-| Finance QP (16 Assets) | 262,144 | 2.00 MB | 775.29 | 338,123,437 evals/sec | 338.12 M/s |
-| Finance QP (16 Assets) | 524,288 | 4.00 MB | 1,551.36 | 337,954,340 evals/sec | 337.95 M/s |
-| Finance QP (16 Assets) | 1,048,576 | 8.00 MB | 2,140.36 | 489,906,179 evals/sec | **489.91 M/s** |
-| Finance QP (16 Assets) | 2,097,152 | 16.00 MB | 2,565.16 | 817,551,051 evals/sec | **817.55 M/s** |
-| Finance QP (16 Assets) | 4,194,304 | 32.00 MB | 4,620.83 | 907,695,920 evals/sec | **907.70 M/s** |
-| OneMax ($L=256$) | 4,096 | 0.25 MB | 251.35 | 16,295,921 evals/sec | 16.30 M/s |
-| OneMax ($L=256$) | 16,384 | 1.00 MB | 248.01 | 66,060,743 evals/sec | 66.06 M/s |
-| OneMax ($L=256$) | 65,536 | 4.00 MB | 301.90 | 217,081,649 evals/sec | 217.08 M/s |
-| OneMax ($L=256$) | 262,144 | 16.00 MB | 913.82 | 286,865,862 evals/sec | 286.87 M/s |
-| OneMax ($L=256$) | 1,048,576 | 64.00 MB | 1,783.04 | 588,083,003 evals/sec | **588.08 M/s** |
-| OneMax ($L=256$) | 4,194,304 | 256.00 MB | 5,892.85 | 711,762,145 evals/sec | **711.76 M/s** |
+| Finance QP (16 Assets) | 4,096 | 0.03 MiB | 220.18 | 18,602,697 evals/sec | 18.60 M/s |
+| Finance QP (16 Assets) | 16,384 | 0.13 MiB | 253.11 | 64,730,430 evals/sec | 64.73 M/s |
+| Finance QP (16 Assets) | 65,536 | 0.50 MiB | 373.02 | 175,689,527 evals/sec | 175.69 M/s |
+| Finance QP (16 Assets) | 131,072 | 1.00 MiB | 557.48 | 235,116,918 evals/sec | 235.12 M/s |
+| Finance QP (16 Assets) | 262,144 | 2.00 MiB | 972.03 | 269,687,036 evals/sec | 269.69 M/s |
+| Finance QP (16 Assets) | 524,288 | 4.00 MiB | 1,508.15 | 347,636,319 evals/sec | 347.64 M/s |
+| Finance QP (16 Assets) | 1,048,576 | 8.00 MiB | 1,485.76 | 705,749,804 evals/sec | **705.75 M/s** |
+| Finance QP (16 Assets) | 2,097,152 | 16.00 MiB | 1,969.09 | 1,065,034,338 evals/sec | **1,065.03 M/s** |
+| Finance QP (16 Assets) | 4,194,304 | 32.00 MiB | 3,601.70 | 1,164,534,525 evals/sec | **1,164.53 M/s** |
+| Finance QP (16 Assets) | 8,388,608 | 64.00 MiB | 6,841.89 | 1,226,065,225 evals/sec | **1,226.07 M/s** |
+| OneMax ($L=256$) | 4,096 | 0.25 MiB | 233.16 | 17,567,383 evals/sec | 17.57 M/s |
+| OneMax ($L=256$) | 16,384 | 1.00 MiB | 247.55 | 66,184,220 evals/sec | 66.18 M/s |
+| OneMax ($L=256$) | 65,536 | 4.00 MiB | 371.22 | 176,544,493 evals/sec | 176.54 M/s |
+| OneMax ($L=256$) | 262,144 | 16.00 MiB | 983.42 | 266,563,400 evals/sec | 266.56 M/s |
+| OneMax ($L=256$) | 1,048,576 | 64.00 MiB | 1,624.61 | 645,431,449 evals/sec | **645.43 M/s** |
+| OneMax ($L=256$) | 2,097,152 | 128.00 MiB | 2,683.18 | 781,591,992 evals/sec | **781.59 M/s** |
+| OneMax ($L=256$) | 4,194,304 | 256.00 MiB | 5,046.04 | 831,207,869 evals/sec | **831.21 M/s** |
 
 #### High-Dimensional Problem Scaling ($N = 65,536$ candidates per batch)
 
 | Dimension ($L$) | 64-bit Words | Batch Memory | Latency / Batch ($\mu\text{s}$) | Evaluation Throughput | Rate |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| $L = 256$ bits | 4 words | 4.00 MB | 366.63 | 178,754,449 evals/sec | **178.75 M/s** |
-| $L = 512$ bits | 8 words | 8.00 MB | 432.71 | 151,454,491 evals/sec | **151.45 M/s** |
-| $L = 1,024$ bits | 16 words | 12.00 MB | 685.66 | 95,580,435 evals/sec | **95.58 M/s** |
-| $L = 2,048$ bits | 32 words | 20.00 MB | 786.81 | 83,293,474 evals/sec | **83.29 M/s** |
-| $L = 4,096$ bits | 64 words | 36.00 MB | 1,364.76 | 48,020,253 evals/sec | **48.02 M/s** |
-| $L = 8,192$ bits | 128 words | 68.00 MB | 2,437.62 | 26,885,195 evals/sec | **26.89 M/s** |
-| $L = 20,480$ bits | 320 words | 164.00 MB | 5,270.87 | 12,433,621 evals/sec | **12.43 M/s** |
+| $L = 256$ bits | 4 words | 4.00 MiB | 342.92 | 191,111,630 evals/sec | **191.11 M/s** |
+| $L = 512$ bits | 8 words | 8.00 MiB | 359.46 | 182,317,921 evals/sec | **182.32 M/s** |
+| $L = 1,024$ bits | 16 words | 12.00 MiB | 575.38 | 113,901,040 evals/sec | **113.90 M/s** |
+| $L = 2,048$ bits | 32 words | 20.00 MiB | 777.37 | 84,304,771 evals/sec | **84.30 M/s** |
+| $L = 4,096$ bits | 64 words | 36.00 MiB | 1,090.89 | 60,075,947 evals/sec | **60.08 M/s** |
+| $L = 8,192$ bits | 128 words | 68.00 MiB | 1,974.46 | 33,191,832 evals/sec | **33.19 M/s** |
+| $L = 20,480$ bits | 320 words | 164.00 MiB | 4,328.27 | 15,141,399 evals/sec | **15.14 M/s** |
 
-### 7.2 CPU Multi-Core Scaling (`bench_throughput`)
+### 7.2 CPU Multi-Core Scaling (`bench_throughput`, `bench_real_domains`)
 
 | Topology | Workload Configuration | Latency / Gen ($\mu\text{s}$) | Evaluation Throughput |
 | :--- | :--- | :--- | :--- |
-| 1 Performance Core | OneMax ($N=2048, L=256$) | 339.37 | 6.03 M/s |
-| 4 Performance Cores (Thread Pool) | OneMax ($N=2048, L=256$) | 326.28 | 6.28 M/s |
-| 4 Performance Cores (Islands) | OneMax ($N=2048, L=256$) | 125.09 | 16.37 M/s |
-| 4 Performance Cores (Islands) | OneMax ($N=4096, L=256$) | 210.07 | 19.50 M/s |
-| 8 Heterogeneous Cores (Dynamic Asymmetric) | OneMax ($N=4096, L=256$) | 195.39 | **20.96 M/s** |
-| 4 Performance Cores (Islands) | Finance QP ($N=1024, L=256$) | 39.16 | **26.15 M/s** |
+| 1 Performance Core | OneMax ($N=2048, L=256$) | 349.17 | 5.87 M/s |
+| 4 Performance Cores (Thread Pool) | OneMax ($N=2048, L=256$) | 330.45 | 6.20 M/s |
+| 4 Performance Cores (Islands) | OneMax ($N=2048, L=256$) | 126.31 | 16.21 M/s |
+| 4 Performance Cores (Islands) | OneMax ($N=4096, L=256$) | 225.40 | 18.17 M/s |
+| 8 Heterogeneous Cores (Asymmetric) | OneMax ($N=4096, L=256$) | 202.98 | **20.18 M/s** |
+| 4 Performance Cores (Islands) | S&P 500 Finance ($N=1024$) | 49.14 | **20.84 M/s** |
+| 4 Performance Cores (Islands) | IEEE RTS-96 ($N=1024$) | 49.76 | **20.58 M/s** |
 
-### 7.3 Quantitative Cross-Framework Systems Comparison
+### 7.3 Note on External Framework Comparisons
 
-| Framework | Implementation Language | Generational Memory Allocation | Host-Device Overhead | Thread Scheduling | Peak Observed Throughput |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **DEAP 1.4** | Python 3.12 / C | Thousands/gen (GIL contention) | IPC Pipe / Serialization | POSIX fork / Multi-process | $1.2 \times 10^5$ evals/s |
-| **GAlib 2.4** | C++98 | $N$ dynamic allocations/gen | None (Single Core) | Homogeneous Pthreads | $8.5 \times 10^5$ evals/s |
-| **Pagmo 2.19**| C++17 | Modest vector reallocations | None (Multi-threaded) | Asynchronous Archipelago | $4.2 \times 10^6$ evals/s |
-| **cuGA** | CUDA C++ | 0 during generation loop | PCIe Host-to-Device ($8\text{--}12\,\mu\text{s}$) | Homogeneous GPU Blocks | $4.5 \times 10^7$ evals/s |
-| **BIG-LL** | **Zig / MSL / Swift** | **0 Bytes (Static Double-Buffered)** | **Zero-Copy Flat UMA Bus** | **Dynamic P/E GCD QoS** | **$>9.2 \times 10^8$ evals/s** |
+Comparative numbers for DEAP, GAlib, Pagmo, and cuGA have been removed because no reproducible comparative harness exists in this repository. All throughput figures above are produced directly by `zig build bench`, `zig build bench-metal`, and `zig build bench-real`.
 
 ---
 
-## 8. Apple Silicon Thunderbolt PCIe Mesh & Distributed Multi-Node Clustering
+## 8. Distributed Transport Status (`src/ipc/`)
 
-While discrete x86 clusters rely on InfiniBand host channel adapters (HCAs) with kernel-level `libibverbs` drivers for RDMA, macOS does not provide native InfiniBand kernel support. However, Apple Silicon hardware features 40–80 Gbps point-to-point **Thunderbolt 4 / 5 PCIe interconnects** natively integrated into the M-series SoC memory fabric.
+`src/ipc/distributed.zig` currently provides:
+* A 128-byte, 64-byte aligned `FrameHeader` definition (`magic = "BIGN"`, `version = 1`).
+* A `TransportType` enum (`shm`, `mpi`, `rdma`, `mesh`).
+* A lock-free in-memory `NetworkMailbox` ring buffer for unit testing and interface staging.
 
-BIG-LL provides the **`AppleMeshTransport`** (`--transport mesh`) specifically tailored for Apple Silicon Studio/Mac Pro clusters:
-* **Zero-Copy Thunderbolt Memory Rings**: Shared ring buffers mapped across Thunderbolt DMA endpoints deliver sub-10 µs elite migration latencies without protocol translation overhead.
-* **BSD `kqueue(2)` Integration**: Low-latency event notifications use macOS `kqueue` with user-space ring polling, avoiding kernel context-switch stalls during microsecond generational cycles.
-* **Asymmetric Node Balancing**: Node workloads are dynamically weighted based on SoC tier (e.g., M2 Ultra vs. M3 Pro) matching the exact core and memory bandwidth capacity of each machine in the mesh.
+`src/ipc/shm.zig` implements anonymous and file-backed shared memory population layouts. Multi-node Thunderbolt PCIe DMA, InfiniBand/RoCE RDMA, `kqueue(2)` polling, and MPI network transports are **not yet implemented**.
 
 ---
 

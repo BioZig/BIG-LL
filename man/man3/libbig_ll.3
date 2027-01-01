@@ -156,7 +156,8 @@ A configuration structure passed to
 .Bl -tag -width "num_threads" -compact
 .It Va enable_dedup
 A boolean flag.
-When set to true, the solver uses an internal 64-bit Robin Hood hash table
+When set to true, the solver uses internal hash-based deduplication
+.Pq Ql L1Dedup / AdaptiveDedup
 to detect identical candidate chromosomes and skip duplicate evaluations.
 .It Va num_threads
 The number of worker threads to spawn for parallel fitness evaluation.
@@ -173,7 +174,7 @@ must be greater than 0 and a multiple of 64.
 .Ar pop_size
 specifies the candidate count per generation.
 .Ar seed
-initializes the internal 64-bit Wyhash pseudo-random generator.
+initializes the internal Xoshiro256 (SplitMix64-seeded) pseudo-random generator.
 Returns an opaque handle on success, or
 .Dv NULL
 if parameters are invalid or memory allocation fails.
